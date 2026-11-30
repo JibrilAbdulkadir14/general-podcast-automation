@@ -19,7 +19,7 @@ GitHub scheduled jobs can run late).
 ## How to deploy
 
 Upload `podcast_sync.py`, `podcast_config.json`, and `README.md` to the ROOT of
-`jibrilliban73/general-podcast-automation` on the `main` branch, replacing
+`JibrilAbdulkadir14/general-podcast-automation` on the `main` branch, replacing
 existing files. Do not upload the enclosing ZIP as a file.
 
 Under Actions > Podcast Playlist Sync, choose Run workflow. Check `dry_run`
