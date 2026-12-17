@@ -1,9 +1,10 @@
 # Tech & Life Pods — 8 podcast sync
 
-This repository runs `Podcast Playlist Sync` automatically using GitHub Actions.
-The workflow is in `.github/workflows/sync.yml` and runs at minute
-11, 26, 41, and 56 of every hour (approximately every 15 minutes;
-GitHub scheduled jobs can run late).
+This repository runs `Podcast Playlist Sync` automatically using GitHub Actions
+(`.github/workflows/sync.yml`) in Calgary time (`America/Edmonton`):
+
+- **4:37 AM and 4:37 PM:** Lightweight read-only check of the playlist and each configured show's latest episode.
+- **5:37 AM and 5:37 PM:** Live sync and newest-first sorting pass (runs after a successful check when Spotify is not in cooldown; GitHub scheduled jobs can run late).
 
 ## How it works
 
