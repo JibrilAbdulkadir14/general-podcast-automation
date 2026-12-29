@@ -19,10 +19,11 @@ from urllib.request import Request
 
 from spotify_http import send_json
 from spotify_capacity import Retention, capacity_info, capacity_line, episode_count, limit_additions
-from playlist_sort import SortError, desired_indices, make_metadata, order_playlist
+from playlist_sort import SortError, date_rank, desired_indices, make_metadata, order_playlist
 
 API_ROOT = "https://api.spotify.com/v1"
 TOKEN_URL = "https://accounts.spotify.com/api/token"
+SORT_MOVE_LIMIT = 20
 
 
 class SyncError(Exception):
@@ -271,30 +272,69 @@ def reconcile(client, config, *, dry_run=False, verify_only=False, sort_playlist
               "remove_copies": sum(plan["baseline"][uri] for uri in plan["remove"]),
               "duplicate_episodes_repaired": len(plan["duplicates"]),
               "dry_run": dry_run, "verify_only": verify_only}
+    audit_read_attempts = 0
+    audit_snapshot = None
     if not dry_run and not verify_only:
         emit_event("membership_plan", required=result["required"],
                    add=result["add"], remove_copies=result["remove_copies"],
                    duplicate_episodes_repaired=result["duplicate_episodes_repaired"])
         attempted = {"DELETE": 0, "POST": 0}
         responses = {"DELETE": 0, "POST": 0}
+        last_write_snapshot = None
+
         def write(method, body, count):
+            nonlocal last_write_snapshot
             attempted[method] += 1
             emit_event("membership_write_attempt", method=method,
                        batch=attempted[method], items=count)
-            client.request(method, path, body=body)
+            resp = client.request(method, path, body=body)
+            if isinstance(resp, dict) and isinstance(resp.get("snapshot_id"), str) and resp["snapshot_id"]:
+                last_write_snapshot = resp["snapshot_id"]
             responses[method] += 1
             # A returned response is not proof that playlist membership changed.
             emit_event("membership_write_response", method=method,
                        batch=responses[method], items=count)
+
         for start in range(0, len(plan["remove"]), 100):
             batch = plan["remove"][start:start + 100]
             write("DELETE", {"items": [{"uri": uri} for uri in batch]}, len(batch))
-        for start in range(0, len(plan["add"]), 100):
-            batch = plan["add"][start:start + 100]
-            write("POST", {"uris": batch}, len(batch))
+        if plan["add"]:
+            by_uri = {uri: episode for episodes in catalogs.values()
+                      for uri, episode in episodes.items()}
+            oldest_first = sorted(plan["add"],
+                                  key=lambda uri: (date_rank(by_uri[uri]), uri))
+            for start in range(0, len(oldest_first), 100):
+                batch = list(reversed(oldest_first[start:start + 100]))
+                write("POST", {"uris": batch, "position": 0}, len(batch))
+            print(f"Added {len(plan['add'])} unfinished episodes at the top of the playlist.")
         result["write_requests"] = {"attempted": attempted, "responses": responses}
         # Independently reread every saved playlist page, even on a no-op run.
-        after = list(client.pages(path, additional_types="track,episode"))
+        audit_read_attempts = 1
+        if sort_playlist:
+            for attempt in range(2):
+                audit_read_attempts = attempt + 1
+                if attempt == 0 and last_write_snapshot:
+                    audit_snapshot = last_write_snapshot
+                else:
+                    audit_snapshot = client.request(
+                        "GET", f'/playlists/{config["playlist_id"]}'
+                    ).get("snapshot_id")
+                if not isinstance(audit_snapshot, str) or not audit_snapshot:
+                    raise SyncError("No playlist snapshot for membership audit; refusing to sort.")
+                after = list(client.pages(path, additional_types="track,episode"))
+                final_snapshot = client.request(
+                    "GET", f'/playlists/{config["playlist_id"]}'
+                ).get("snapshot_id")
+                if final_snapshot == audit_snapshot:
+                    break
+                if attempt == 0:
+                    print("Playlist changed during membership audit; retrying the read-only audit once. "
+                          "Episode writes will not be repeated.", flush=True)
+                else:
+                    raise SyncError("Playlist kept changing during both membership audit reads; "
+                                    "no stale sorting positions were used. Episode writes were not repeated.")
+        else:
+            after = list(client.pages(path, additional_types="track,episode"))
     else:
         after = before
     # Only start a crossing cleanup after ordinary membership writes have been verified.
@@ -303,12 +343,16 @@ def reconcile(client, config, *, dry_run=False, verify_only=False, sort_playlist
         after, capacity_snapshot, capacity_removed, capacity_status = retention.cleanup(client, after, catalogs)
         plan["desired"] = {uri for uri in plan["desired"] if not retention.suppressed(uri)}
         result["required"] = len(plan["desired"])
+        if capacity_snapshot is not None:
+            audit_snapshot = capacity_snapshot
     result["capacity"] = capacity_info(episode_count(after))
     result["capacity"].update({"removed_this_run": capacity_removed, "status": capacity_status,
                                "deferred_additions": deferred})
     result["audit"] = audit(plan, after)
+    result["audit_read_attempts"] = audit_read_attempts
     result["playlist_items"] = len(after)
-    result["verified"] = not any(result["audit"].values())
+    result["scanned_scope_verified"] = not any(result["audit"].values())
+    result["verified"] = result["scanned_scope_verified"]
     actual = counts(after)
     for row, episodes in zip(summary, catalogs.values()):
         row["present_once"] = sum(uri in plan["desired"] and actual[uri] == 1 for uri in episodes)
@@ -326,12 +370,18 @@ def reconcile(client, config, *, dry_run=False, verify_only=False, sort_playlist
             if verify_only and not result["ordered"]:
                 raise SyncError("Membership verified but playlist order needs repair.")
         else:
+            sort_progress = {}
             result["ordered"] = order_playlist(
                 client, config["playlist_id"], config["shows"],
-                catalogs=sort_catalogs, max_moves=20,
+                catalogs=sort_catalogs, max_moves=SORT_MOVE_LIMIT,
+                audited_entries=after, audited_snapshot=audit_snapshot,
+                progress=sort_progress,
             )
+            result["sort_progress"] = sort_progress
             if not result["ordered"]:
-                raise SyncError("Membership verified; safe sorting made progress and will continue next run.")
+                print("SYNC PROGRESS: membership audit passed and bounded sorting "
+                      "was verified; newest-first order is still incomplete.", flush=True)
+        result["sorting_status"] = "complete" if result["ordered"] else "in_progress"
     return result
 
 
@@ -358,7 +408,15 @@ def emit_report(result):
                   f'Capacity cleanup: {c["status"]}; removed {c["removed_this_run"]:,} oldest episodes this run; '
                   f'{c["deferred_additions"]:,} additions deferred.', ""]
     if "ordered" in result:
-        lines += ["Order: " + ("VERIFIED: newest episode first across all podcasts." if result["ordered"] else "Preview: sorting needed."), ""]
+        lines += ["Order: " + ("VERIFIED: newest episode first across all podcasts." if result["ordered"]
+                             else "IN PROGRESS: bounded sorting completed safely; more scheduled syncs are needed."), ""]
+        progress = result.get("sort_progress")
+        if progress is not None:
+            lines += [f'Sorting backlog: {progress["estimated_moves_before"]} estimated moves before; '
+                      f'{progress["estimated_moves_remaining"]} estimated moves remaining '
+                      f'({progress["estimated_moves_reduced"]:+d} reduction); '
+                      f'{progress["moves_completed"]} confirmed moves completed; '
+                      f'trend={progress["trend"]}.', ""]
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as target:
             target.write("\n".join(lines))
@@ -395,4 +453,3 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-

@@ -8,14 +8,15 @@ This repository runs `Podcast Playlist Sync` automatically using GitHub Actions
 
 ## How it works
 
-- Adds unplayed and partially played episodes from all eight configured shows.
+- Adds unplayed and partially played episodes from all eight configured shows, prepending newly added episodes newest-first at the top of the playlist.
 - Removes managed episodes Spotify reports as fully played.
 - Detects and repairs duplicate managed episodes.
 - Leaves unrelated playlist content unchanged.
 - Scans all catalog pages, fails safely when playback state is unknown,
   and rereads the saved playlist to verify the result.
+- Performs bounded newest-first sorting across all shows (at most 20 reorder moves per sync, reporting progress cleanly without failing when more moves remain).
 - Uses the repository's encrypted `SPOTIFY_REFRESH_TOKEN` secret and
-  the Spotify app Client ID in `podcast_sync.py`. No secret is stored in code.
+  the dedicated Spotify app Client ID. No secret is stored in code.
 
 ## How to deploy
 
@@ -39,28 +40,28 @@ for a preview, or UNCHECK it to do the live sync. The scheduled run is live.
 
 The existing check and sync times remain unchanged.
 
-## Shared Spotify API cooldown
+## Shared Spotify API cooldown (12 hours)
 
-WTJ, Tech & Life Pods and Politics now check one shared cooldown before
-any scheduled or GitHub Actions manual Spotify check/sync. A long HTTP 429
-(or exhausted short retry) immediately stops the affected run and records
-Spotify's Retry-After deadline in the local cache. A post-run step publishes
-only that Unix timestamp as a named GitHub Actions artifact, even when the
-Spotify step failed. The next workflow reads the public artifact metadata
-from all three repositories and honors the latest active deadline. No extra
-Spotify requests, new GitHub secret, credential, or listening data is shared.
+WTJ, Tech & Life Pods, and Politics share one unified **12-hour** cooldown
+before any scheduled or manual Spotify check/sync (matching the 12-hour
+cooldown used by `youtubers-auto-saver`, `wtj-collections`, and
+`british-and-running-collection`):
 
-During a cooldown, scheduled workflows may still appear in Actions, but their
-Spotify steps are skipped with a clear deferred summary. If GitHub cooldown
-metadata cannot be checked, the workflow defers rather than risk Spotify
-requests. When the deadline has passed, the next normal scheduled read-only
-check can run; scheduled writes still require a successful recent check.
-The original schedules, short Retry-After handling, playlist audit and sorting
-rules remain unchanged. An already-running job cannot be remotely cancelled
-by this mechanism; any later invocation checks before starting Spotify access.
-Keep the three repositories public for these unauthenticated metadata reads;
-if their visibility changes, the guard will safely defer until access is restored.
-Push-triggered preflight runs remain offline and do not publish cooldown markers.
+- **12-hour cap (`43,200` seconds):** A long HTTP 429 (or exhausted short retry)
+  immediately pauses the run cleanly (warning annotation, exit `0`) and records
+  a 12-hour recovery deadline (capping multi-day `Retry-After` headers to 12 hours).
+  A post-run step publishes that Unix timestamp as a named GitHub Actions artifact.
+- **Authenticated cross-repo check:** Before touching Spotify, `shared_cooldown.py`
+  queries artifact metadata across all three podcast repositories using
+  `GITHUB_TOKEN` (with unauthenticated fallback and 5xx retries so shared
+  runner IPs do not falsely defer) and honors any active 12-hour deadline or
+  optional `SPOTIFY_COOLDOWN_UNTIL` repository variable.
+- **No overlapping scheduled runs:** Scheduled runs check whether a sibling
+  podcast repository currently has a scheduled/manual run in progress and defer
+  safely if so. Manual runs include an `ignore_cooldown` override input when
+  explicitly needed.
+- **Offline push preflight:** Push-triggered preflight runs execute unit tests
+  only and never contact Spotify or publish cooldown markers.
 
 
 ## Automatic playlist capacity cleanup

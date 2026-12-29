@@ -1,5 +1,6 @@
 import contextlib
 import copy
+from datetime import date, timedelta
 import io
 import unittest
 from unittest.mock import patch
@@ -22,6 +23,7 @@ class Client:
         self.reads = []
         self.drop_add = False
         self.fail_catalog = False
+        self.snapshot = 1
 
     def pages(self, path, **kwargs):
         self.reads.append(path)
@@ -31,13 +33,21 @@ class Client:
             raise sync.SyncError("failed page")
         return iter(copy.deepcopy(self.catalogs[path.split("/")[2]]))
 
-    def request(self, method, path, *, body):
+    def request(self, method, path, *, body=None):
+        if method == "GET":
+            return {"snapshot_id": str(self.snapshot)}
         self.writes.append((method, body))
         if method == "DELETE":
             remove = {item["uri"] for item in body["items"]}
             self.entries = [entry for entry in self.entries if sync.item_from_entry(entry).get("uri") not in remove]
+            self.snapshot += 1
         elif not self.drop_add:
-            self.entries.extend({"item": {"uri": uri}} for uri in body["uris"])
+            added = [{"item": {"uri": uri}} for uri in body["uris"]]
+            if body.get("position") == 0:
+                self.entries[:0] = added
+            else:
+                self.entries.extend(added)
+            self.snapshot += 1
         return {}
 
 
@@ -48,7 +58,8 @@ class ReconciliationTests(unittest.TestCase):
                    {"item": episode("excluded")}, other, {"item": None}]
         client = Client(entries, [episode("keep"), episode("new", position=1234), episode("done", True),
                                   episode("unavailable", is_playable=False)])
-        result = sync.reconcile(client, CONFIG)
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = sync.reconcile(client, CONFIG)
         self.assertTrue(result["verified"])
         self.assertEqual(result["required"], 2)
         self.assertEqual(result["duplicate_episodes_repaired"], 1)
@@ -58,7 +69,8 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(sync.counts(client.entries)["spotify:episode:keep"], 1)
         self.assertEqual(sum(path.startswith("/playlists/") for path in client.reads), 2)
         client.writes.clear()
-        again = sync.reconcile(client, CONFIG)
+        with contextlib.redirect_stdout(io.StringIO()):
+            again = sync.reconcile(client, CONFIG)
         self.assertTrue(again["verified"])
         self.assertEqual(client.writes, [])
         self.assertEqual((again["add"], again["remove_copies"]), (0, 0))
@@ -83,28 +95,59 @@ class ReconciliationTests(unittest.TestCase):
     def test_verification_detects_silently_lost_addition(self):
         client = Client()
         client.drop_add = True
-        with self.assertRaisesRegex(sync.SyncError, "verification failed"):
-            sync.reconcile(client, CONFIG)
+        with contextlib.redirect_stdout(io.StringIO()), patch.dict("os.environ", {}, clear=True):
+            with self.assertRaisesRegex(sync.SyncError, "verification failed"):
+                sync.reconcile(client, CONFIG)
 
     def test_preview_and_verify_only_do_not_mutate(self):
         client = Client()
         result = sync.reconcile(client, CONFIG, dry_run=True)
         self.assertFalse(result["verified"])
         self.assertEqual(result["audit"]["missing"], 1)
-        with self.assertRaisesRegex(sync.SyncError, "verification failed"):
-            sync.reconcile(client, CONFIG, verify_only=True)
+        with contextlib.redirect_stdout(io.StringIO()), patch.dict("os.environ", {}, clear=True):
+            with self.assertRaisesRegex(sync.SyncError, "verification failed"):
+                sync.reconcile(client, CONFIG, verify_only=True)
         self.assertEqual(client.writes, [])
+
+    def test_new_episodes_prepend_newest_first_without_waiting_for_sort(self):
+        client = Client(
+            [{"item": episode("existing", release_date="2026-10-01")}],
+            [episode("older", release_date="2026-10-02"),
+             episode("existing", release_date="2026-10-01"),
+             episode("latest", release_date="2026-11-17"),
+             episode("middle", release_date="2026-11-15")])
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = sync.reconcile(client, CONFIG)
+        self.assertTrue(result["verified"])
+        self.assertEqual([sync.item_from_entry(item).get("uri") for item in client.entries],
+                         ["spotify:episode:latest", "spotify:episode:middle",
+                          "spotify:episode:older", "spotify:episode:existing"])
+        self.assertEqual(client.writes[0][1]["position"], 0)
+
+    def test_prepend_batches_keep_global_newest_first(self):
+        dated = [episode(str(i), release_date=(date(2026, 1, 1)
+                 + timedelta(days=i)).isoformat()) for i in range(205)]
+        client = Client(episodes=dated)
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = sync.reconcile(client, CONFIG)
+        self.assertTrue(result["verified"])
+        self.assertEqual([sync.item_from_entry(item)["uri"] for item in client.entries],
+                         ["spotify:episode:" + str(i) for i in reversed(range(205))])
+        self.assertEqual([body["position"] for method, body in client.writes
+                          if method == "POST"], [0, 0, 0])
 
     def test_large_catalog_batches_additions_and_removals(self):
         episodes = [episode(str(i)) for i in range(205)] + [episode("done" + str(i), True) for i in range(101)]
         client = Client([{"item": item} for item in episodes[205:]], episodes)
-        result = sync.reconcile(client, CONFIG)
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = sync.reconcile(client, CONFIG)
         self.assertTrue(result["verified"])
         self.assertEqual([method for method, _ in client.writes], ["DELETE", "DELETE", "POST", "POST", "POST"])
         self.assertEqual([len(body.get("uris", body.get("items"))) for _, body in client.writes], [100, 1, 100, 100, 5])
 
     def test_reports_never_include_episode_uris_or_credentials(self):
-        result = sync.reconcile(Client(), CONFIG)
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = sync.reconcile(Client(), CONFIG)
         with contextlib.redirect_stdout(io.StringIO()) as output, patch.dict("os.environ", {}, clear=True):
             sync.emit_report(result)
         self.assertNotIn("spotify:episode:", output.getvalue())

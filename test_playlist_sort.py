@@ -87,12 +87,76 @@ class OrderingTests(unittest.TestCase):
         self.assertTrue(sorter.order_playlist(client, "test", {"a": "A"}))
         self.assertEqual([display(e) for e in client.entries], ["new", "old"])
 
+    def test_audited_entries_are_reused_and_then_independently_verified(self):
+        class Counting(FakeSpotify):
+            playlist_reads = 0
+            def pages(self, path, **kwargs):
+                if path == "/playlists/test/items":
+                    self.playlist_reads += 1
+                return super().pages(path, **kwargs)
+        client = Counting([entry("old"), entry("new")], {"a": [episode("old", "2020"), episode("new", "2026")]})
+        audited = copy.deepcopy(client.entries)
+        self.assertTrue(sorter.order_playlist(client, "test", {"a": "A"},
+                                             audited_entries=audited, audited_snapshot=str(client.snapshot)))
+        self.assertEqual(client.playlist_reads, 1)  # The final verification, not a second initial read.
+        self.assertEqual([display(e) for e in client.entries], ["new", "old"])
+
+    def test_stale_audited_snapshot_refuses_to_move_any_items(self):
+        client = FakeSpotify([entry("old"), entry("new")], {"a": [episode("old", "2020"), episode("new", "2026")]})
+        audited = copy.deepcopy(client.entries)
+        client.snapshot += 1
+        with self.assertRaisesRegex(sorter.SortError, "changed after membership verification"):
+            sorter.order_playlist(client, "test", {"a": "A"}, audited_entries=audited, audited_snapshot="1")
+        self.assertEqual(client.moves, [])
+
     def test_only_one_show_sorts_newest_first(self):
         shows = {"w": "What's The Juice?"}
         episodes = {"w": [episode("older", "2023"), episode("newer", "2026-10-12")]}
         fake = FakeSpotify([entry("older"), entry("newer")], episodes)
         self.assertTrue(sorter.order_playlist(fake, "test", shows))
         self.assertEqual([display(e) for e in fake.entries], ["newer", "older"])
+
+    def test_backlog_report_tracks_verified_moves_without_extra_spotify_reads(self):
+        shows = {"a": "Podcast"}
+        catalog = {"a": [episode(f"e{i:03}", f"2025-{1+i//28:02}-{1+i%28:02}") for i in range(65)]}
+        source = [entry(f"e{i:03}") for i in range(65)]
+
+        class Counting(FakeSpotify):
+            playlist_reads = 0
+            def pages(self, path, **kwargs):
+                if path == "/playlists/test/items":
+                    self.playlist_reads += 1
+                return super().pages(path, **kwargs)
+
+        fake = Counting(source, catalog)
+        report = {}
+        done = sorter.order_playlist(fake, "test", shows, max_moves=20, progress=report)
+        self.assertFalse(done)
+        self.assertEqual(fake.playlist_reads, 2)  # Initial audit and final validation.
+        self.assertEqual(report["moves_completed"], 20)
+        self.assertEqual(report["estimated_moves_before"], 64)
+        self.assertEqual(report["estimated_moves_remaining"], 44)
+        self.assertEqual(report["estimated_moves_reduced"], 20)
+        self.assertEqual(report["trend"], "shrinking")
+        self.assertEqual(len(fake.moves), 20)
+
+        for _ in range(4):
+            report = {}
+            done = sorter.order_playlist(fake, "test", shows, max_moves=20, progress=report)
+            if done:
+                break
+        self.assertTrue(done)
+        self.assertEqual(report["estimated_moves_remaining"], 0)
+        self.assertEqual(report["trend"], "complete")
+        self.assertEqual(report["moves_completed"], 4)
+        self.assertEqual(len(fake.moves), 64)
+
+        report = {}
+        done = sorter.order_playlist(fake, "test", shows, max_moves=20, progress=report)
+        self.assertTrue(done)
+        self.assertEqual(report, {"moves_completed": 0, "estimated_moves_before": 0,
+                                  "estimated_moves_remaining": 0, "estimated_moves_reduced": 0,
+                                  "trend": "complete"})
 
     def test_moves_cap_and_next_run_continues(self):
         shows = {"a": "Podcast"}

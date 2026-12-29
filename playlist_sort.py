@@ -15,9 +15,10 @@ import os
 from pathlib import Path
 import sys
 import time
-from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from spotify_http import send_json
 
 API = "https://api.spotify.com/v1"
 TOKEN_URL = "https://accounts.spotify.com/api/token"
@@ -81,11 +82,7 @@ def make_metadata(shows, catalogs):
 
 
 def desired_indices(entries, metadata):
-    """All podcast episodes newest first; non-episodes retain their relative order.
-
-    Unique occurrence indexes allow existing duplicates or unavailable entries
-    to be moved without removing, recreating, or changing any playlist content.
-    """
+    """All podcast episodes newest first; non-episodes retain their relative order."""
     uris = [extract_uri(e) for e in entries]
 
     def key(i):
@@ -93,8 +90,6 @@ def desired_indices(entries, metadata):
         if uri in metadata:
             _, date = metadata[uri]
             return (0, -date, i)
-        # Episodes already in the playlist can belong to additional podcasts.
-        # Their own release date still participates in the global ordering.
         if isinstance(uri, str) and uri.startswith("spotify:episode:"):
             entry = entries[i]
             item = entry.get("item") or entry.get("track") or {}
@@ -105,11 +100,7 @@ def desired_indices(entries, metadata):
 
 
 def plan_moves(entries, metadata, limit=MAX_MOVES):
-    """Return (position moves, projected occurrence-order, is_complete).
-
-    A move is (range_start, insert_before, range_length); each range is
-    contiguous, up to 100 items, and is moved earlier into its target position.
-    """
+    """Return (position moves, projected occurrence-order, is_complete)."""
     current = list(range(len(entries)))
     wanted = desired_indices(entries, metadata)
     moves = []
@@ -142,30 +133,15 @@ class Spotify:
 
     @staticmethod
     def send(request, action):
-        for attempt in range(3):
-            try:
-                with urlopen(request, timeout=45) as response:
-                    body = response.read()
-                    return json.loads(body) if body else {}
-            except HTTPError as exc:
-                if exc.code == 429 and attempt < 2:
-                    wait_text = exc.headers.get("Retry-After", "5")
-                    wait = int(wait_text) if wait_text.isdecimal() else 5
-                    if wait > 30:
-                        raise SortError("Spotify rate-limited sorting; a future scheduled run can retry") from None
-                    time.sleep(max(wait, 1))
-                    continue
-                raise SortError(f"Spotify HTTP {exc.code} while {action}; no further moves attempted") from None
-            except (OSError, URLError, TimeoutError):
-                raise SortError(f"Spotify connection failed while {action}; retry later") from None
-        raise SortError("Spotify rate limit exceeded")
+        return send_json(request, action, SortError)
 
     def access_token(self):
         if self.token and time.time() < self.expiry:
             return self.token
         payload = urlencode({"grant_type": "refresh_token", "client_id": self.client_id,
                              "refresh_token": self.refresh_token}).encode()
-        data = self.send(Request(TOKEN_URL, data=payload, method="POST"), "refreshing token")
+        data = self.send(Request(TOKEN_URL, data=payload, method="POST",
+                                 headers={"Content-Type": "application/x-www-form-urlencoded"}), "refreshing token")
         if data.get("refresh_token") and data["refresh_token"] != self.refresh_token:
             raise SortError("Spotify rotated its refresh token; update GitHub secret before next run")
         if not data.get("access_token"):
@@ -208,42 +184,63 @@ class Spotify:
         raise SortError("Spotify pagination exceeded safety limit")
 
 
-def order_playlist(client, playlist_id, shows, *, max_moves=MAX_MOVES, catalogs=None):
+def estimated_remaining_moves(entries, metadata):
+    """Simulate the current greedy sorter in memory; make no Spotify requests."""
+    moves, _, complete = plan_moves(entries, metadata, limit=len(entries))
+    if not complete:
+        raise SortError("Unable to finish in-memory sorting estimate")
+    return len(moves)
+
+
+def order_playlist(client, playlist_id, shows, *, max_moves=MAX_MOVES, catalogs=None,
+                   audited_entries=None, audited_snapshot=None, progress=None):
     path = f"/playlists/{playlist_id}/items"
-    # Check a snapshot before and after reading; never move positions from a
-    # stale playlist state. New sync runs are serialized by GitHub concurrency.
-    for read_attempt in range(3):
+    if audited_entries is not None:
+        if not isinstance(audited_snapshot, str) or not audited_snapshot:
+            raise SortError("No verified playlist snapshot; no moves attempted")
         start_snapshot = client.request("GET", f"/playlists/{playlist_id}").get("snapshot_id")
-        if not isinstance(start_snapshot, str) or not start_snapshot:
-            raise SortError("No Spotify playlist snapshot; no moves attempted")
-        entries = list(client.pages(path, additional_types="track,episode"))
-        if client.request("GET", f"/playlists/{playlist_id}").get("snapshot_id") == start_snapshot:
-            break
-        print("Playlist changed during read; rereading before any reorder.", flush=True)
+        if start_snapshot != audited_snapshot:
+            raise SortError("Playlist changed after membership verification; no moves attempted")
+        entries = audited_entries
     else:
-        raise SortError("Playlist kept changing during reads; no stale positions were reordered")
+        for read_attempt in range(3):
+            start_snapshot = client.request("GET", f"/playlists/{playlist_id}").get("snapshot_id")
+            if not isinstance(start_snapshot, str) or not start_snapshot:
+                raise SortError("No Spotify playlist snapshot; no moves attempted")
+            entries = list(client.pages(path, additional_types="track,episode"))
+            if client.request("GET", f"/playlists/{playlist_id}").get("snapshot_id") == start_snapshot:
+                break
+            print("Playlist changed during read; rereading before any reorder.", flush=True)
+        else:
+            raise SortError("Playlist kept changing during reads; no stale positions were reordered")
     if catalogs is None:
         catalogs = {show_id: list(client.pages(f"/shows/{show_id}/episodes")) for show_id in shows}
     if any(not catalog for catalog in catalogs.values()):
         raise SortError("A podcast catalog is empty; no moves attempted")
     metadata = make_metadata(shows, catalogs)
     moves, projected, done = plan_moves(entries, metadata, max_moves)
+    estimated_before = estimated_remaining_moves(entries, metadata) if progress is not None else None
     if not moves:
-        print(f"SORT VERIFIED: {len(entries)} items already newest-first across all podcasts")
-        return True
+        if progress is not None:
+            progress.update({"moves_completed": 0, "estimated_moves_before": estimated_before,
+                             "estimated_moves_remaining": estimated_before,
+                             "estimated_moves_reduced": 0,
+                             "trend": "complete" if done else "stalled"})
+        if done:
+            print(f"SORT VERIFIED: {len(entries)} items already newest-first across all podcasts")
+        return done
 
     snapshot = start_snapshot
     print(f"Sorting {len(entries)} items newest-first; {len(moves)} safe moves planned.", flush=True)
     for move_number, (source, dest, count) in enumerate(moves, 1):
         response = client.request("PUT", path, body={"range_start": source, "insert_before": dest,
-                                                    "range_length": count, "snapshot_id": snapshot})
+                                                     "range_length": count, "snapshot_id": snapshot})
         snapshot = response.get("snapshot_id")
         if not snapshot:
             raise SortError("Spotify did not confirm playlist reorder snapshot")
         if move_number % 25 == 0:
             print(f"Sorting progress: {move_number}/{len(moves)} safe moves completed.", flush=True)
 
-    # Independently reread to confirm neither content nor ordering was lost.
     after = list(client.pages(path, additional_types="track,episode"))
     before_uris = [extract_uri(e) for e in entries]
     after_uris = [extract_uri(e) for e in after]
@@ -252,6 +249,19 @@ def order_playlist(client, playlist_id, shows, *, max_moves=MAX_MOVES, catalogs=
         raise SortError("Playlist contents changed while sorting; inspect the saved playlist")
     if after_uris != expected:
         raise SortError("Spotify returned a different order; inspect the playlist before retrying")
+    if progress is not None:
+        estimated_after = estimated_remaining_moves(after, metadata)
+        reduced = estimated_before - estimated_after
+        trend = ("complete" if done else "shrinking" if reduced > 0
+                 else "stalled" if reduced == 0 else "growing")
+        progress.update({"moves_completed": len(moves),
+                         "estimated_moves_before": estimated_before,
+                         "estimated_moves_remaining": estimated_after,
+                         "estimated_moves_reduced": reduced,
+                         "trend": trend})
+        print(f"SORT BACKLOG: {estimated_before} estimated moves before; "
+              f"{estimated_after} estimated moves remaining; trend={trend}. "
+              "Estimates assume no future playlist changes.", flush=True)
     if done:
         print(f"SORT VERIFIED: {len(after)} items in newest-release-first order across all podcasts ({len(moves)} moves)")
     else:
