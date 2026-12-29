@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 import time
 from verified_sync import Spotify, SyncError
+from spotify_capacity import capacity_line
 
 
 def light_check(client, config):
@@ -41,6 +42,7 @@ def main():
         lines = ['## Read-only Spotify episode check', '',
                  f"Playlist: {config['name']}",
                  f"Current playlist items: {result['total']}",
+                 capacity_line(result["total"]),
                  f"Subscribed podcasts checked: {len(result['latest'])}", '',
                  '| Podcast | Most recent episode release date |', '| --- | --- |']
         for name, date in result['latest']:
@@ -67,3 +69,4 @@ def main():
 
 if __name__ == '__main__':
     sys.exit(main())
+
