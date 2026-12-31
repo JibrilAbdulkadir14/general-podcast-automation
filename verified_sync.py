@@ -24,6 +24,8 @@ from playlist_sort import SortError, date_rank, desired_indices, make_metadata, 
 API_ROOT = "https://api.spotify.com/v1"
 TOKEN_URL = "https://accounts.spotify.com/api/token"
 SORT_MOVE_LIMIT = 20
+SNAPSHOT_SETTLE_ATTEMPTS = 24
+SNAPSHOT_SETTLE_DELAY = 5.0
 
 
 class SyncError(Exception):
@@ -281,6 +283,11 @@ def reconcile(client, config, *, dry_run=False, verify_only=False, sort_playlist
         attempted = {"DELETE": 0, "POST": 0}
         responses = {"DELETE": 0, "POST": 0}
         last_write_snapshot = None
+        prior_snapshots = set()
+        if sort_playlist and (plan["remove"] or plan["add"]):
+            pre_snap = client.request("GET", f'/playlists/{config["playlist_id"]}').get("snapshot_id")
+            if isinstance(pre_snap, str) and pre_snap:
+                prior_snapshots.add(pre_snap)
 
         def write(method, body, count):
             nonlocal last_write_snapshot
@@ -289,7 +296,10 @@ def reconcile(client, config, *, dry_run=False, verify_only=False, sort_playlist
                        batch=attempted[method], items=count)
             resp = client.request(method, path, body=body)
             if isinstance(resp, dict) and isinstance(resp.get("snapshot_id"), str) and resp["snapshot_id"]:
+                if last_write_snapshot:
+                    prior_snapshots.add(last_write_snapshot)
                 last_write_snapshot = resp["snapshot_id"]
+                prior_snapshots.discard(last_write_snapshot)
             responses[method] += 1
             # A returned response is not proof that playlist membership changed.
             emit_event("membership_write_response", method=method,
@@ -319,12 +329,26 @@ def reconcile(client, config, *, dry_run=False, verify_only=False, sort_playlist
                     audit_snapshot = client.request(
                         "GET", f'/playlists/{config["playlist_id"]}'
                     ).get("snapshot_id")
+                    if last_write_snapshot and audit_snapshot in prior_snapshots:
+                        audit_snapshot = last_write_snapshot
                 if not isinstance(audit_snapshot, str) or not audit_snapshot:
                     raise SyncError("No playlist snapshot for membership audit; refusing to sort.")
                 after = list(client.pages(path, additional_types="track,episode"))
                 final_snapshot = client.request(
                     "GET", f'/playlists/{config["playlist_id"]}'
                 ).get("snapshot_id")
+                if (
+                    last_write_snapshot
+                    and final_snapshot in prior_snapshots
+                    and not any(audit(plan, after).values())
+                ):
+                    for _ in range(SNAPSHOT_SETTLE_ATTEMPTS):
+                        time.sleep(SNAPSHOT_SETTLE_DELAY)
+                        final_snapshot = client.request(
+                            "GET", f'/playlists/{config["playlist_id"]}'
+                        ).get("snapshot_id")
+                        if final_snapshot not in prior_snapshots:
+                            break
                 if final_snapshot == audit_snapshot:
                     break
                 if attempt == 0:
